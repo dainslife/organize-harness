@@ -46,6 +46,30 @@ Also exported: `assess_rule_risk(rule, *, home=None) -> RiskAssessment` (used
 by the app's fat-finger guard), `CUSTOM_HARNESS_TEMPLATE` (starter source for
 the GUI's **Create** button), taxonomy tables, and `safety_warnings(rule)`.
 
+## Safety policy
+
+`generation_safety_errors` is enforced in code for generated rules, whatever
+the prompt or the model says:
+
+- **Actions and filters**: `shell`, `python`, `write`, `symlink`, `hardlink`,
+  `delete` and the `python` filter are blocked. Deletion is `trash` only.
+- **Paths**: only folders inside a user home or a volume. System, hidden and
+  `~/Library`-style folders are blocked regardless of letter case.
+- **Narrowing**: `trash` and `rename` need a filter that really narrows the
+  target. With `filter_mode: any`, every filter must be narrowing.
+- **Templates**: organize evaluates `{...}` as code, even in a simulation, so
+  `{path.unlink()}` would delete the file. Only attribute/index access and
+  `now()`, `utcnow()`, `today()`, `strftime('...')`, `lower()`, `upper()`,
+  `title()`, `capitalize()`, `strip()`, `split('...')` and `replace('a', 'b')`
+  are accepted. Anything else, including `|` filters, is rejected.
+
+Hand-written rules are not blocked. `assess_rule_risk` reports their risks
+instead, for example `unsafe_template` for a template with a method call outside
+that list or a `{% ... %}` block.
+
+Negate a filter with organize's own syntax, `- not name: ...` or `- not empty`.
+The nested `not: {name: ...}` form is converted automatically.
+
 ## Custom user harness
 
 In **LLM settings → Rule-generation harness**, pick the **Creator-provided
@@ -67,7 +91,7 @@ attributes/methods:
 behavior and only changes the prompt:
 
 ```sh
-cp packages/organize-harness/examples/custom_harness.py ~/my_harness.py
+cp examples/custom_harness.py ~/my_harness.py
 ```
 
 Custom harnesses are explicit opt-in and are **trusted local Python code**:
