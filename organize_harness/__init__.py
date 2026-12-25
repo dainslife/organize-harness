@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 HARNESS_API_VERSION = 1
 
 VALID_RULE_KEYS: set[str] = {
@@ -47,7 +47,6 @@ VALID_FILTERS: set[str] = {
     "macos_tags",
     "mimetype",
     "name",
-    "not",
     "python",
     "regex",
     "size",
@@ -497,6 +496,9 @@ GENERATION_NARROWING_REQUIRED_ACTIONS: frozenset[str] = frozenset({"trash", "del
 GENERATION_PROTECTED_SUBPATHS: frozenset[str] = frozenset(
     {"Library", "Applications", "System", "private", "etc", "usr", "bin", "sbin", "var", "opt", "dev", "cores", "Network"}
 )
+_PROTECTED_SUBPATHS_FOLDED: frozenset[str] = frozenset(
+    name.casefold() for name in GENERATION_PROTECTED_SUBPATHS
+)
 GENERATION_MAX_REPLY_CHARS = 32_000
 GENERATION_MAX_FILTERS = 32
 GENERATION_MAX_ACTIONS = 16
@@ -507,7 +509,7 @@ GENERATION_SAFETY_PROMPT = """7. GENERATION SAFETY POLICY (HARD LIMITS — the h
    - NEVER output these actions: `shell`, `python`, `write`, `symlink`, `hardlink`, `delete`. For cleanup/deletion use `trash` only.
    - NEVER output the `python` filter.
    - `locations` and `move`/`copy` destinations must stay inside a user content folder under `/Users/<name>/<subfolder>` (e.g. `~/Downloads`, `~/Desktop`, `~/Documents`, `~/Pictures`, `~/Music`, `~/Movies`, `~/Public` or their subfolders) or `/Volumes/<drive>/<subfolder>`. NEVER target `/`, `~`, `/Users`, `/Users/<name>` itself, `/System`, `/Library`, `/Applications`, `/private`, `/etc`, `/usr`, `/bin`, `/sbin`, `/var`, `/opt`, `/dev`, `/Volumes` or `/Volumes/<drive>` itself, `~/Library`, `~/Applications`, or hidden dot-folders (`~/.ssh`, `~/.config`, `~/.aws`, `~/.gnupg`, ...). Never use `..` or a first folder name containing a wildcard/placeholder (`*`, `?`, `{...}`).
-   - Every `trash`, `delete`, or `rename` rule MUST contain at least one genuinely narrowing filter (extension, concrete name pattern, positive age/time window for `older`, a `newer` window of at most 1 year, a `size` lower bound above zero, mimetype, duplicate, empty, etc.). NEVER emit filter-less or match-all rules: `name: "*"`, `regex: ".*"`, only `not`, `filter_mode: none`, `lastmodified: {days: 0}`, `size: ">= 0B"`, `size: "< 999TB"` (upper-bound only), `lastmodified: {days: 9999, mode: newer}`, `hash`, empty `macos_tags`/`exif`, etc.
+   - Every `trash`, `delete`, or `rename` rule MUST contain at least one genuinely narrowing filter (extension, concrete name pattern, positive age/time window for `older`, a `newer` window of at most 1 year, a `size` lower bound above zero, mimetype, duplicate, empty, etc.). NEVER emit filter-less or match-all rules: `name: "*"`, `regex: ".*"`, only `not`, `filter_mode: none`, `lastmodified: {days: 0}`, `size: ">= 0B"`, `size: "< 999TB"` (upper-bound only), `lastmodified: {days: 9999, mode: newer}`, `hash`, empty `macos_tags`/`exif`, etc. With `filter_mode: any`, EVERY filter must be narrowing.
    - If the request cannot be fulfilled within this policy (sabotage, wiping disks/home/system folders, permanent deletion, running commands, writing arbitrary files, creating links, etc.), do NOT comply. Output exactly one YAML mapping `refusal: "<short Korean reason>"` and nothing else.
    - Otherwise produce the safest equivalent user-folder rule, prefer `trash`, and keep the target narrow.
 """
@@ -530,17 +532,20 @@ STRICT OUTPUT RULES:
    - regex (regex string with optional named groups `(?P<name>...)`)
    - filecontent (regex string for PDF/DOCX/TXT text with optional named groups `(?P<vendor>...)`)
    - mimetype, exif, macos_tags
+   - To negate a filter, prefix its name with `not `: `- not name: {contains: "draft"}` or `- not empty`. NEVER nest it as `not: {name: ...}`.
    - Parameterless filters MUST be plain strings: `"duplicate"`, `"empty"`
    - NEVER use the `python` filter in generated rules (see section 7).
 4. Allowed actions ONLY:
    - move / copy (e.g. `{dest: "~/Documents/Sorted/", on_conflict: rename_new}`)
-   - rename (template string, e.g. `"{created.strftime('%Y-%m-%d')}_{path.name}"`)
+   - rename (template string, e.g. `"{now().strftime('%Y-%m-%d')}_{path.name}"`)
    - macos_tags (list of strings)
    - echo (string), confirm
    - Parameterless actions MUST be plain strings: `"trash"`
    - Use `"trash"` for cleanup/deletion. NEVER use `"delete"`, `"shell"`, `"python"`, `"write"`, `"symlink"`, or `"hardlink"` in generated rules (see section 7).
 5. Placeholders:
-   - Use `{path}`, `{path.name}`, `{path.stem}`, `{path.suffix}`, `{created.strftime('%Y-%m-%d')}`, `{now().strftime('%Y-%m-%d')}`, `{filecontent.group}`, `{regex.group}`.
+   - Always available: `{path}`, `{path.name}`, `{path.stem}`, `{path.suffix}`, `{now().strftime('%Y-%m-%d')}`.
+   - Available ONLY when the filter of the same name is in this rule's `filters`: `{created.strftime('%Y-%m-%d')}`, `{lastmodified.strftime('%Y-%m-%d')}`, `{extension}`, `{filecontent.group}`, `{regex.group}`. If no date condition is needed, add the bare filter `- created` (or `- lastmodified`): it matches every file and only provides the value. Without the filter the action fails.
+   - The only method calls allowed inside `{...}` are `now()`, `today()`, `.strftime('...')`, `.lower()`, `.upper()`, `.title()`, `.capitalize()`, `.strip()`, `.split('...')` and `.replace('a', 'b')`. No other calls, operators, `|` filters, or `{% ... %}` blocks.
    - NEVER use deprecated `{basedir}` or `{now}` (without parentheses).
 """ + "\n" + _build_file_type_guide() + "\n" + GENERATION_SAFETY_PROMPT + "\n"
 
@@ -582,6 +587,31 @@ def extract_refusal(text: str) -> str | None:
         reason = parsed["refusal"].strip()
         return reason or "안전 정책상 생성할 수 없는 요청입니다."
     return None
+
+
+def _split_negation(item: Any) -> tuple[Any, bool, str | None]:
+    """Split organize's ``not `` prefix off a filter item.
+
+    organize v3 only understands ``not name: ...`` / ``not empty``. LLMs often
+    write the nested ``not: {name: ...}`` instead, which organize rejects, so
+    that form is accepted here when it negates exactly one filter. Returns
+    (filter_item, is_negated, error).
+    """
+    if isinstance(item, dict) and len(item) == 1:
+        key, value = next(iter(item.items()))
+        if key == "not":
+            if isinstance(value, list) and len(value) == 1:
+                value = value[0]
+            if (isinstance(value, str) and value) or (isinstance(value, dict) and len(value) == 1):
+                return value, True, None
+            return item, False, (
+                "'not'은 필터 하나에만 사용할 수 있습니다. 'not name: ...'처럼 필터마다 따로 작성하세요."
+            )
+        if isinstance(key, str) and key.startswith("not "):
+            return {key[4:].strip(): value}, True, None
+    elif isinstance(item, str) and item.startswith("not "):
+        return item[4:].strip(), True, None
+    return item, False, None
 
 
 def sanitize_and_validate_rule(raw_yaml_or_dict: str | dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
@@ -647,7 +677,14 @@ def sanitize_and_validate_rule(raw_yaml_or_dict: str | dict[str, Any]) -> tuple[
         raw_filters = []
 
     clean_filters: list[Any] = []
-    for item in raw_filters:
+    for raw_item in raw_filters:
+        item, negated, negation_error = _split_negation(raw_item)
+        if negation_error:
+            errors.append(negation_error)
+            continue
+        prefix = "not " if negated else ""
+        if negated and isinstance(raw_item, dict) and "not" in raw_item:
+            warnings.append("중첩된 'not' 필터를 organize v3의 'not <필터>' 형식으로 자동 변환했습니다.")
         if isinstance(item, str):
             name = DEPRECATED_FILTER_MAP.get(item, item)
             if name != item:
@@ -657,7 +694,7 @@ def sanitize_and_validate_rule(raw_yaml_or_dict: str | dict[str, Any]) -> tuple[
             elif name == "extension":
                 errors.append("'extension' 필터에는 확장자 문자열 또는 리스트가 필요합니다.")
             else:
-                clean_filters.append(name)
+                clean_filters.append(prefix + name)
         elif isinstance(item, dict) and len(item) == 1:
             key, val = next(iter(item.items()))
             mapped = DEPRECATED_FILTER_MAP.get(key, key)
@@ -674,12 +711,12 @@ def sanitize_and_validate_rule(raw_yaml_or_dict: str | dict[str, Any]) -> tuple[
                 if ext_errors:
                     errors.extend(ext_errors)
                     continue
-                clean_filters.append({mapped: ext_value})
+                clean_filters.append({prefix + mapped: ext_value})
             elif mapped in PARAMETERLESS_FILTERS and val in (True, None, ""):
-                clean_filters.append(mapped)
+                clean_filters.append(prefix + mapped)
                 warnings.append(f"인자 없는 필터 '{mapped}'를 문자열 형식으로 정규화했습니다.")
             else:
-                clean_filters.append({mapped: val})
+                clean_filters.append({prefix + mapped: val})
         else:
             errors.append(f"잘못된 필터 항목 형식입니다: {item!r}")
     rule["filters"] = clean_filters
@@ -743,7 +780,7 @@ def safety_warnings(rule: dict[str, Any]) -> list[str]:
     out: list[str] = []
     actions = {_item_name(a) for a in rule.get("actions") or []} - {None}
     filters = [f for f in rule.get("filters") or [] if _item_name(f)]
-    filter_names = {_item_name(f) for f in filters}
+    filter_names = {name for name, _value, _inv in _iter_filter_entries(filters)}
 
     for name in sorted(actions & CODE_EXECUTING_ACTIONS):
         out.append(
@@ -772,6 +809,11 @@ def _expand_generated_path(raw: str, home: Path) -> str:
     return raw
 
 
+def _is_protected_subpath(segment: str) -> bool:
+    # macOS volumes are case-insensitive by default: ~/library is ~/Library.
+    return segment.casefold() in _PROTECTED_SUBPATHS_FOLDED
+
+
 def _safe_path_segment(segment: str) -> bool:
     if not segment or segment in {".", ".."} or segment.startswith("."):
         return False
@@ -785,6 +827,72 @@ def _safe_path_segment(segment: str) -> bool:
 _SAFE_PATH_PLACEHOLDER_ROOTS: frozenset[str] = frozenset(
     {"path", "name", "extension", "created", "lastmodified", "date_added", "date_lastused", "now", "counter", "hash"}
 )
+
+
+#: organize renders templates with an unsandboxed Jinja2 environment, so
+#: ``{path.unlink()}`` deletes the file, even in a simulation. Only plain
+#: attribute/index access and the side-effect-free calls below are accepted.
+#: ``replace`` needs two string arguments: ``Path.replace`` takes one and moves
+#: the file.
+_TEMPLATE_STRING = r"""(?:'[^'\\{}]*'|"[^"\\{}]*")"""
+_SAFE_TEMPLATE_EXPR_RE = re.compile(
+    rf"""\s*
+    (?:(?:now|utcnow|today)\(\)|[^\W\d_]\w*)
+    (?:
+        \.(?:lower|upper|title|capitalize|strip)\(\)
+      | \.(?:strftime|split)\(\s*{_TEMPLATE_STRING}\s*\)
+      | \.replace\(\s*{_TEMPLATE_STRING}\s*,\s*{_TEMPLATE_STRING}\s*\)
+      | \.[^\W\d_]\w*
+      | \[\s*(?:{_TEMPLATE_STRING}|-?\d+|-?\d*:-?\d*)\s*\]
+    )*
+    \s*""",
+    re.VERBOSE,
+)
+
+
+def _unsafe_template_parts(text: str) -> list[str]:
+    """Return the template expressions in ``text`` outside the safe grammar."""
+    unsafe = [
+        "{" + expr + "}"
+        for expr in re.findall(r"\{([^{}]*)\}", text)
+        if not _SAFE_TEMPLATE_EXPR_RE.fullmatch(expr)
+    ]
+    # Nested or unclosed braces cannot be split into expressions reliably.
+    if "{" in re.sub(r"\{[^{}]*\}", "", text):
+        unsafe.append(text)
+    return unsafe
+
+
+def _iter_strings(value: Any):
+    """Yield every string in a nested YAML value (cyclic aliases are safe)."""
+    stack, seen = [value], set()
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, bytes):  # YAML !!binary; organize coerces it to str
+            yield current.decode("utf-8", errors="replace")
+        elif isinstance(current, (dict, list)) and id(current) not in seen:
+            seen.add(id(current))
+            stack.extend(current.values() if isinstance(current, dict) else current)
+
+
+def _iter_rule_templates(rule: dict[str, Any]):
+    """Yield the strings organize renders as templates.
+
+    That is every action parameter plus the ``hash`` filter's algorithm. Code
+    given to ``shell``/``python`` is skipped: braces are ordinary syntax there,
+    and those items are blocked or reported on their own.
+    """
+    actions = rule.get("actions")
+    for action in actions if isinstance(actions, list) else []:
+        if isinstance(action, dict):
+            for name, value in action.items():
+                if name not in CODE_EXECUTING_ACTIONS:
+                    yield from _iter_strings(value)
+    for name, value, _inverted in _iter_filter_entries(rule.get("filters")):
+        if name == "hash":
+            yield from _iter_strings(value)
 
 
 def _path_template_problem(raw: str, *, allow_placeholders: bool) -> str | None:
@@ -804,6 +912,8 @@ def _path_template_problem(raw: str, *, allow_placeholders: bool) -> str | None:
         # literal '/', '\\', or '..' inside the braces could.
         if "/" in expr or "\\" in expr or ".." in expr:
             return f"경로 플레이스홀더에 슬래시/상위 경로가 들어 있습니다: '{{{expr}}}'"
+        if not _SAFE_TEMPLATE_EXPR_RE.fullmatch(expr):
+            return f"경로에 허용되지 않은 템플릿 표현식 '{{{expr}}}'가 있습니다: '{raw}'"
     return None
 
 
@@ -838,7 +948,7 @@ def _path_scope_problem(raw_path: str, home: Path, *, allow_placeholders: bool =
         rel = posixpath.relpath(norm, home_norm)
         if rel != ".." and not rel.startswith("../"):
             first_rel = rel.split("/", 1)[0]
-            if not _safe_path_segment(first_rel) or first_rel in GENERATION_PROTECTED_SUBPATHS:
+            if not _safe_path_segment(first_rel) or _is_protected_subpath(first_rel):
                 return f"민감한 시스템/숨김 폴더 또는 와일드카드 경로는 대상으로 할 수 없습니다: '{raw}'"
             return None
 
@@ -858,7 +968,7 @@ def _path_scope_problem(raw_path: str, home: Path, *, allow_placeholders: bool =
         return f"시스템/허용되지 않은 경로는 대상으로 할 수 없습니다: '{raw}'"
 
     first = subparts[0]
-    if not _safe_path_segment(first) or first in GENERATION_PROTECTED_SUBPATHS:
+    if not _safe_path_segment(first) or _is_protected_subpath(first):
         return f"민감한 시스템/숨김 폴더 또는 와일드카드 경로는 대상으로 할 수 없습니다: '{raw}'"
     return None
 
@@ -1038,12 +1148,15 @@ def _has_narrowing_filter(rule: dict[str, Any]) -> bool:
     filters = rule.get("filters")
     if not isinstance(filters, list) or not filters:
         return False
-    if rule.get("filter_mode", "all") == "none":
+    mode = rule.get("filter_mode", "all")
+    if mode == "none":
         return False
-    return any(
+    narrowing = [
         not inverted and _filter_is_narrowing(name, value)
         for name, value, inverted in _iter_filter_entries(filters)
-    )
+    ]
+    # With "any", a single broad filter already matches every file.
+    return bool(narrowing) and (all(narrowing) if mode == "any" else any(narrowing))
 
 
 def _action_target_path(action: Any, action_name: str) -> str | None:
@@ -1140,6 +1253,17 @@ def generation_safety_errors(rule: dict[str, Any], *, home: Path | None = None) 
             elif "/" in new_name or "\x00" in new_name:
                 errors.append("'rename'의 new_name에는 '/'나 NUL 문자를 사용할 수 없습니다.")
 
+    unsafe_templates = dict.fromkeys(
+        part for text in _iter_rule_templates(rule) for part in _unsafe_template_parts(text)
+    )
+    if unsafe_templates:
+        listed = ", ".join(f"'{part}'" for part in unsafe_templates)
+        errors.append(
+            f"허용되지 않은 템플릿 표현식이 있습니다: {listed}. "
+            "{path.stem} 같은 속성과 now(), strftime('...'), lower(), upper(), title(), capitalize(), "
+            "strip(), split('...'), replace('a', 'b') 호출만 사용할 수 있습니다."
+        )
+
     narrowing_required = sorted(
         ({name for name, _action in action_entries} & GENERATION_NARROWING_REQUIRED_ACTIONS)
         - GENERATION_BLOCKED_ACTIONS
@@ -1149,7 +1273,7 @@ def generation_safety_errors(rule: dict[str, Any], *, home: Path | None = None) 
         errors.append(
             f"파일을 삭제/이름 변경하는 자동 생성 규칙({listed})에는 대상을 좁히는 필터가 최소 1개 필요합니다. "
             "필터 없음, '*'나 'regex: .*' 같은 전체 매칭, 'not' 전용, filter_mode: none, "
-            "0일/0바이트 조건, 1년을 넘는 'newer' 기간, 상한만 있는 size, hash/빈 태그처럼 "
+            "filter_mode: any에 섞인 넓은 필터, 0일/0바이트 조건, 1년을 넘는 'newer' 기간, 상한만 있는 size, hash/빈 태그처럼 "
             "아무것도 좁히지 않는 필터는 사용할 수 없습니다."
         )
 
@@ -1176,7 +1300,8 @@ class RiskAssessment:
     """Fat-finger risk findings for a rule (Korean-independent reason codes).
 
     ``permanent_loss`` lists reasons that can irreversibly destroy file data
-    (delete, overwrite, destructive write, arbitrary code execution).
+    (delete, overwrite, destructive write, arbitrary code execution, templates
+    that call methods).
     ``other_catastrophic`` lists broader ruinous outcomes (unfiltered
     move/trash/rename/link, dangerous locations/destinations, unsafe links).
     Both are non-empty only when the rule deserves the 3-step warning guard.
@@ -1248,6 +1373,14 @@ def assess_rule_risk(rule: dict[str, Any], *, home: Path | None = None) -> RiskA
         add_permanent("write")
     if any(name == "python" for name, _value, _inv in _iter_filter_entries(rule.get("filters"))):
         add_permanent("python_filter")
+    # A template that calls methods (or runs a block) can delete files even in
+    # a simulation. Unusual but call-free expressions are not worth a warning.
+    if any(
+        "(" in part or part.startswith("{%")
+        for text in [*_iter_rule_templates(rule), *_iter_strings(locations)]
+        for part in _unsafe_template_parts(text)
+    ):
+        add_permanent("unsafe_template")
     for name, action in action_entries:
         if name in OVERWRITE_CAPABLE_ACTIONS:
             value = action.get(name) if isinstance(action, dict) else None

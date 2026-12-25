@@ -14,10 +14,10 @@ the manifest in the app repository after an intentional change:
 python3 scripts/update_harness_integrity.py  # run from the organize-gui checkout
 ```
 
-Installation (the app depends on this repository at the pinned `v1.0.0` tag):
+Installation (the app depends on this repository at the pinned `v1.0.1` tag):
 
 ```sh
-pip install "organize-harness @ git+https://github.com/dainslife/organize-harness.git@v1.0.0"
+pip install "organize-harness @ git+https://github.com/dainslife/organize-harness.git@v1.0.1"
 ```
 
 For harness development, use an editable install:
